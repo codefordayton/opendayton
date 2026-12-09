@@ -58,14 +58,44 @@ _ANCHOR = re.compile(
 )
 _FILE_EXT = re.compile(r"\.(zip|htm|html)$", re.I)
 
-# CAMA tables we load, and the .DAT file each comes from.
+# CAMA tables we load, and the file each comes from. Through October 2026 the
+# County shipped fixed-width PARDAT.DAT; from the 2026-11-30 extract on it
+# ships pardat.csv with a header row. Both are read (see load_cama).
 CAMA_TABLES = {
-    "PARDAT": "PARDAT.DAT",
-    "DWELDAT": "DWELL.DAT",
-    "PERMIT": "PERMIT.DAT",
-    "COMAPT": "COMAPT.DAT",
+    "PARDAT": "PARDAT",
+    "DWELDAT": "DWELL",
+    "PERMIT": "PERMIT",
+    "COMAPT": "COMAPT",
 }
 CAMA_CODE_FILES = ["GRADE", "EXTWALL", "HEAT", "BSMT", "ATTIC", "SHFACT", "NBHD"]
+
+# The CSV headers are whatever the County's export query selected: some columns
+# are abbreviated or aliased (B1, A2 …) and dates arrive as the SQL expression
+# that formatted them. This maps CSV header -> the layout-PDF column name the
+# SQL in load_cama uses. The aliased DWELL columns were identified by position
+# against the layout and checked against the last fixed-width extract.
+CAMA_CSV_ALIASES = {
+    "PARDAT": {"TX": "TAXYR", "LUNT": "LIVUNIT"},
+    "DWELDAT": {
+        "CD": "CARD", "TX": "TAXYR", "STRY": "STORIES", "YRREM": "YRREMOD",
+        "B1": "RMTOT", "B2": "RMBED", "A1": "RMFAM", "B3": "FIXBATH", "A2": "FIXHALF",
+        "A4": "WBFP_O",
+    },
+    "PERMIT": {"ADRSUF": "ADSUF", "ADRSUF2": "ADSUF2"},
+    "COMAPT": {"USE": "USETYPE", "BTH": "BATH", "HF": "HALF", "DEACT": "DEACTIVAT"},
+}
+# Columns the fixed-width extract had and the CSV does not; loaded as empty so
+# the published schema stays the same.
+CAMA_CSV_ABSENT = {"PERMIT": ["DEACTIVAT"]}
+# The CSV permit file only goes back about two years (33,664 rows against
+# 253,634 in the fixed-width file). The last fixed-width extract is still on
+# the County's site, so permit history is loaded from it and the current CSV is
+# laid over the top (see load_cama). Older permits are therefore frozen as the
+# County had them on this date.
+CAMA_PERMIT_HISTORY = "Cama_Files_20261031.zip"
+CAMA_PERMIT_HISTORY_URL = BASE + "data/Cama/" + CAMA_PERMIT_HISTORY
+# "TO_CHAR(WEN,'DD-MON-RR')" -> WEN, "SUBSTR(NUM,1,18)" -> NUM
+_SQL_EXPR_HEADER = re.compile(r"^\w+\(\s*(\w+)\s*,.*\)$")
 
 # Columns dropped unless --include-pii. Matched case-insensitively after
 # header cleanup, against every CSV-derived table.
@@ -99,6 +129,24 @@ def _date_key(url: str) -> str:
     return m.group(1) if m else ""
 
 
+def _nbhd_fallback(client: httpx.Client) -> list[dict]:
+    """Find the newest neighborhood-codes file without the listing page.
+
+    The County's NC listing has been seen returning a server error while the
+    files themselves stayed up. They are published on the 1st of each month
+    under a predictable name, so probe back from this month.
+    """
+    y, m = date.today().year, date.today().month
+    for _ in range(12):
+        name = f"neighborhood_codes_{y}{m:02d}01.htm"
+        url = BASE + "data/nbhd_code_monthly/" + name
+        if client.head(url).status_code == 200:
+            print(f"  NC: listing page is down; found {name} by direct URL")
+            return [{"label": name, "url": url}]
+        y, m = (y, m - 1) if m > 1 else (y - 1, 12)
+    return []
+
+
 def discover(client: httpx.Client) -> dict[str, list[str]]:
     """Return the download URLs to use: newest TR/DQ/CC/NC, every YS year."""
     chosen: dict[str, list[str]] = {}
@@ -106,7 +154,7 @@ def discover(client: httpx.Client) -> dict[str, list[str]]:
         page = client.get(LISTING.format(code=code)).text
         files = parse_listing(page)
         if code == "NC":
-            files = [f for f in files if f["url"].lower().endswith((".htm", ".html"))]
+            files = [f for f in files if f["url"].lower().endswith((".htm", ".html"))] or _nbhd_fallback(client)
         else:
             files = [f for f in files if f["url"].lower().endswith(".zip")]
         if not files:
@@ -183,7 +231,10 @@ def _normalize_csv(src, target: Path) -> None:
     """
     text = io.TextIOWrapper(src, encoding="cp1252", errors="replace", newline="")
     reader = csv.reader(text)
-    header = [h.strip() for h in next(reader)]
+    header = next(reader)
+    while not header:  # the CAMA CSVs open with a blank line
+        header = next(reader)
+    header = [h.strip() for h in header]
     kept = dropped = 0
     with open(target, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f, quoting=csv.QUOTE_MINIMAL)
@@ -356,11 +407,42 @@ def cama_to_csv(spec: dict, table: str, dat: Path, out_csv: Path) -> int:
     return n
 
 
+def cama_csv_to_raw(con, table: str, src: Path) -> int:
+    """Load a CAMA CSV as raw_<table>, with headers renamed to the layout's column names."""
+    header = next(csv.reader(open(src, encoding="utf-8", newline="")))
+    aliases = CAMA_CSV_ALIASES.get(table, {})
+    select = []
+    for h in header:
+        m = _SQL_EXPR_HEADER.match(h)
+        name = m.group(1).upper() if m else h.upper()
+        select.append('"{}" AS "{}"'.format(h.replace('"', '""'), aliases.get(name, name)))
+    select += [f'NULL::VARCHAR AS "{c}"' for c in CAMA_CSV_ABSENT.get(table, [])]
+    con.execute(
+        f"CREATE OR REPLACE TEMP TABLE raw_{table} AS SELECT {', '.join(select)} "
+        f"FROM read_csv('{src}', all_varchar=true, header=true)"
+    )
+    return con.execute(f"SELECT count(*) FROM raw_{table}").fetchone()[0]
+
+
 def load_cama_codes(con, cama_dir: Path) -> int:
-    """DWELDAT lookup tables shipped as tiny .DAT files: 'DWELDAT GRADE   1A+ VERY GOOD +'."""
+    """DWELDAT lookup tables, shipped as tiny files.
+
+    Fixed-width: 'DWELDAT GRADE   1A+ VERY GOOD +'
+    CSV:         "DWELDAT","GRADE",1,"A+","VERY GOOD +"
+    The CSV extract has no NBHD file; nbhd_codes (from the County's
+    neighborhood page) covers those.
+    """
     rows = []
     line_re = re.compile(r"^(\S+)\s+(\S+)\s+(\S+)\s+(.*?)\s*$")
     for name in CAMA_CODE_FILES:
+        c = cama_dir / f"{name.lower()}.csv"
+        if c.exists():
+            reader = csv.reader(open(c, encoding="utf-8", newline=""))
+            next(reader)  # header
+            for r in reader:
+                if len(r) == 5:
+                    rows.append((r[0], r[1].replace("-", ""), r[3], r[4]))
+            continue
         p = cama_dir / f"{name}.DAT"
         if not p.exists():
             continue
@@ -388,10 +470,33 @@ def load_cama_codes(con, cama_dir: Path) -> int:
     return len(rows)
 
 
-def load_cama(con, spec: dict, cama_dir: Path, *, include_pii: bool) -> dict[str, int]:
+def _permit_select(raw: str) -> str:
+    return f"""
+        SELECT parid AS parcel_id, nullif(num,'') AS permit_number,
+               {mc_date_sql('permdt')} AS permit_date,
+               nullif(why,'') AS permit_type,
+               nullif(trim(concat_ws(' ', nullif(adrno,'0'), adradd, adrdir, adrstr, adsuf, adsuf2)), '') AS address,
+               try_cast(amount AS DECIMAL(14,2)) AS amount,
+               nullif(flag,'') AS status_code,
+               nullif(trim(concat_ws(' ', note1, note2, note3)), '') AS notes,
+               {mc_date_sql('deactivat')} AS deactivated_date
+        FROM {raw}
+    """
+
+
+def load_cama(con, spec: dict, cama_dir: Path, *, include_pii: bool, permit_history_dir: Path | None = None) -> dict[str, int]:
     counts = {}
-    for table, fname in CAMA_TABLES.items():
-        dat = cama_dir / fname
+    for table, stem in CAMA_TABLES.items():
+        src_csv = cama_dir / f"{stem.lower()}.csv"
+        dat = cama_dir / f"{stem}.DAT"
+        if src_csv.exists():
+            counts[table] = cama_csv_to_raw(con, table, src_csv)
+            continue
+        if not dat.exists():
+            raise SystemExit(
+                f"CAMA extract has neither {src_csv.name} nor {dat.name} — the County has changed "
+                f"the file layout again; see what is in {cama_dir}"
+            )
         tmp = EXTRACT / f"cama_{table}.csv"
         n = cama_to_csv(spec, table, dat, tmp)
         con.execute(f"CREATE OR REPLACE TEMP TABLE raw_{table} AS SELECT * FROM read_csv('{tmp}', all_varchar=true, header=true)")
@@ -435,19 +540,26 @@ def load_cama(con, spec: dict, cama_dir: Path, *, include_pii: bool) -> dict[str
         FROM raw_DWELDAT
     """)
     # PERMIT -> cama_permit
-    con.execute(f"""
-        CREATE OR REPLACE TABLE cama_permit AS
-        SELECT parid AS parcel_id, nullif(num,'') AS permit_number,
-               {mc_date_sql('permdt')} AS permit_date,
-               nullif(why,'') AS permit_type,
-               nullif(trim(concat_ws(' ', nullif(adrno,'0'), adradd, adrdir, adrstr, adsuf, adsuf2)), '') AS address,
-               try_cast(amount AS DECIMAL(14,2)) AS amount,
-               nullif(flag,'') AS status_code,
-               nullif(trim(concat_ws(' ', note1, note2, note3)), '') AS notes,
-               {mc_date_sql('deactivat')} AS deactivated_date
-        FROM raw_PERMIT
-    """)
+    con.execute(f"CREATE OR REPLACE TABLE cama_permit AS {_permit_select('raw_PERMIT')}")
+    if permit_history_dir is not None:
+        # Current file wins: a history row is kept only when the current file
+        # has no permit with the same parcel, number, and date, so a permit
+        # that has since been closed shows its current status once.
+        tmp = EXTRACT / "cama_PERMIT_history.csv"
+        cama_to_csv(spec, "PERMIT", permit_history_dir / "PERMIT.DAT", tmp)
+        con.execute(f"CREATE OR REPLACE TEMP TABLE raw_PERMIT_HIST AS SELECT * FROM read_csv('{tmp}', all_varchar=true, header=true)")
+        con.execute(f"""
+            INSERT INTO cama_permit
+            SELECT h.* FROM ({_permit_select('raw_PERMIT_HIST')}) h
+            WHERE NOT EXISTS (
+                SELECT 1 FROM cama_permit c
+                WHERE c.parcel_id = h.parcel_id
+                  AND c.permit_number IS NOT DISTINCT FROM h.permit_number
+                  AND c.permit_date IS NOT DISTINCT FROM h.permit_date)
+        """)
+        con.execute("DROP TABLE raw_PERMIT_HIST")
     con.execute("DELETE FROM cama_permit WHERE permit_date > current_date + INTERVAL 1 YEAR")
+    counts["PERMIT"] = con.execute("SELECT count(*) FROM cama_permit").fetchone()[0]
     # COMAPT -> cama_apartment
     con.execute("""
         CREATE OR REPLACE TABLE cama_apartment AS
@@ -538,6 +650,8 @@ def main(argv: list[str] | None = None) -> int:
             chosen = discover(client)
             print("Downloading …")
             local = {code: [download(client, u) for u in urls] for code, urls in chosen.items()}
+            if _date_key(local["CC"][0].name) > _date_key(CAMA_PERMIT_HISTORY):
+                download(client, CAMA_PERMIT_HISTORY_URL)
 
     print("Extracting …")
     taxroll_csv = extract_members(local["TR"][0], None, EXTRACT / "taxroll")
@@ -545,8 +659,20 @@ def main(argv: list[str] | None = None) -> int:
     sales_csvs = []
     for z in local["YS"]:
         sales_csvs += [p for p in extract_members(z, None, EXTRACT / "sales" / z.stem) if p.suffix.lower() == ".csv"]
-    cama_dir = EXTRACT / "cama"
-    extract_members(local["CC"][0], list(CAMA_TABLES.values()) + [f"{c}.DAT" for c in CAMA_CODE_FILES], cama_dir)
+    # One directory per zip: extract_members skips files already on disk, and
+    # the CAMA member names don't carry a date, so a shared directory would
+    # keep serving last month's files.
+    cama_dir = EXTRACT / "cama" / local["CC"][0].stem
+    stems = list(CAMA_TABLES.values()) + CAMA_CODE_FILES
+    extract_members(local["CC"][0], [f"{s}.DAT" for s in stems] + [f"{s.lower()}.csv" for s in stems], cama_dir)
+
+    permit_history_dir = None
+    if _date_key(local["CC"][0].name) > _date_key(CAMA_PERMIT_HISTORY):
+        history_zip = DOWNLOADS / CAMA_PERMIT_HISTORY
+        if not history_zip.exists():
+            raise SystemExit(f"permit history needs {history_zip} — download it from {CAMA_PERMIT_HISTORY_URL}")
+        permit_history_dir = EXTRACT / "cama" / history_zip.stem
+        extract_members(history_zip, ["PERMIT.DAT"], permit_history_dir)
 
     if args.out.exists():
         args.out.unlink()
@@ -571,7 +697,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("Loading CAMA …")
     spec = json.load(open(CAMA_SPEC))
-    for k, v in load_cama(con, spec, cama_dir, include_pii=args.include_pii).items():
+    for k, v in load_cama(con, spec, cama_dir, include_pii=args.include_pii, permit_history_dir=permit_history_dir).items():
         counts[f"cama_{k}"] = v
         print(f"  {k}: {v:,}")
 
@@ -593,7 +719,7 @@ def main(argv: list[str] | None = None) -> int:
         ("sales", f"SALES_{min(_date_key(p.name) for p in local['YS'])}..{max(_date_key(p.name) for p in local['YS'])}.zip", fdate(local["YS"][-1]) or date.today(), counts["sales"]),
         ("cama_parcel", local["CC"][0].name, fdate(local["CC"][0]), counts["cama_PARDAT"]),
         ("cama_dwelling", local["CC"][0].name, fdate(local["CC"][0]), counts["cama_DWELDAT"]),
-        ("cama_permit", local["CC"][0].name, fdate(local["CC"][0]), counts["cama_PERMIT"]),
+        ("cama_permit", local["CC"][0].name + (f" + history to {CAMA_PERMIT_HISTORY}" if permit_history_dir else ""), fdate(local["CC"][0]), counts["cama_PERMIT"]),
         ("cama_apartment", local["CC"][0].name, fdate(local["CC"][0]), counts["cama_COMAPT"]),
         ("cama_codes", local["CC"][0].name, fdate(local["CC"][0]), counts["cama_codes"]),
         ("nbhd_codes", local["NC"][0].name, fdate(local["NC"][0]), counts["nbhd_codes"]),
