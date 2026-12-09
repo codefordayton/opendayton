@@ -193,7 +193,10 @@ tables:
       (~250,000, mostly 1990s to date, ~10,000/year): permit number, date,
       type (DWLG, ADDN, ALT, DEMO, ELECTRIC, FURNACE, AC, GAS LINE, REMODEL,
       FENCING, …), address, amount, and status. DEMO is demolition. The 2019
-      spike is the Memorial Day tornado outbreak.
+      spike is the Memorial Day tornado outbreak. Since November 2026 the
+      County's extract only carries about the last two years, so older permits
+      are kept as they stood in the 2026-10-31 extract — their status may be
+      out of date.
     columns:
       parcel_id: Parcel ID.
       permit_number: Permit number (jurisdiction-prefixed, e.g. BLD08-00158).
@@ -203,7 +206,7 @@ tables:
       amount: Declared value/amount ($); often 0.
       status_code: Status — C complete/closed, O open, R.
       notes: Permit notes.
-      deactivated_date: Date the record was deactivated, if any.
+      deactivated_date: Date the record was deactivated, if any. Rarely set, and never on permits added after October 2026.
 
   cama_apartment:
     description: >
@@ -227,10 +230,10 @@ tables:
     description: >
       Code lookup tables shipped with the CAMA extract plus the standard CDU
       condition codes. Join on column_name and code to decode cama_dwelling
-      codes and Auditor neighborhood numbers.
+      codes. Auditor neighborhood numbers are in nbhd_codes.
     columns:
-      cama_table: Source table (DWELDAT or PARDAT).
-      column_name: Column the code belongs to (EXTWALL, BSMT, HEAT, ATTIC, GRADE, CDU, SHFACT, NBHD).
+      cama_table: Source table (DWELDAT).
+      column_name: Column the code belongs to (EXTWALL, BSMT, HEAT, ATTIC, GRADE, CDU, SHFACT).
       code: Code value.
       description: Meaning.
 
